@@ -20,6 +20,8 @@ BLOCKED_ENDPOINTS: frozenset[str] = frozenset(
         "core/firmware/poweroff",
         "core/firmware/update",
         "core/firmware/upgrade",
+        "core/firmware/reboot",
+        "core/firmware/reinstall",
     }
 )
 

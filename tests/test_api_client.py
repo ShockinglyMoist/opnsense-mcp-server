@@ -75,6 +75,8 @@ class TestBlocklist:
             "core/system/halt",
             "core/system/reboot",
             "core/firmware/poweroff",
+            "core/firmware/reboot",
+            "core/firmware/reinstall",
             "core/firmware/update",
             "core/firmware/upgrade",
         }

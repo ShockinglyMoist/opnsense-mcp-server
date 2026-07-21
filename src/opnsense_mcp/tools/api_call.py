@@ -27,6 +27,10 @@ from opnsense_mcp.server import get_api, mcp
 # LLM context window.
 _MAX_RESPONSE_BYTES = 50 * 1024
 
+# Largest rowCount honored on a params dict — protects server/client memory
+# against a caller (or LLM) requesting an absurdly large result set.
+_MAX_ROW_COUNT = 5000
+
 # Conservative WRITE-verb regex. If write=False and the command begins with one
 # of these verbs the call is refused outright with instructions to pass
 # write=True. Prefix-anchored (re.match) against the lowercased command token.
@@ -35,7 +39,8 @@ _WRITE_VERB_RE = re.compile(
     r"restart|stop|start|reboot|create|remove|save|revert|cancel|upload|"
     r"install|patch|power|halt|kill|wipe|reset|disconnect|renew|release|"
     r"enable|disable|sign|revoke|generate|move|clear|activate|deactivate|"
-    r"register|deregister|connect)",
+    r"register|deregister|connect|upgrade|reinstall|reload|sync|resync|"
+    r"restore|provision|deploy|run|trigger|boot)",
     re.IGNORECASE,
 )
 
@@ -47,21 +52,44 @@ _READ_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Path segments must be plain identifiers — nothing that could be interpreted
+# as a URL query string, fragment, or shell/HTTP metacharacter.
+_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+# Key names whose VALUE is treated as a secret and redacted from responses:
+# private keys (WireGuard/IPsec/TLS/CA), PSKs, passwords, and API secrets.
+_SECRET_KEY_RE = re.compile(
+    r"(priv_?key|privkey|private_?key|psk|pre_?shared_?key|passphrase|password|"
+    r"passwd|secret|api_?secret|tls_?key|shared_?key)",
+    re.IGNORECASE,
+)
+
 
 def _normalize_path(raw: str) -> str:
     """Canonicalize an API path so the blocklist cannot be bypassed.
 
     Repeatedly URL-decodes (defeating single and multi-layer percent-encoding),
-    normalizes backslashes to forward slashes, then collapses ``.``/``..``
-    segments and redundant slashes. The returned path has no leading/trailing
-    slashes and no dot-segments, so it is safe to hand to both
-    ``_check_blocklist`` and the HTTP client with identical meaning.
+    normalizes backslashes to forward slashes, then discards everything from
+    the first ``?`` or ``#`` onward — a query string or fragment is never
+    forwarded by this tool, and without this cut a suffix like
+    ``?x=1``/``#frag`` (or their encoded forms ``%3F``/``%23``) would make the
+    blocklist-checked string differ from the path httpx actually routes on
+    (httpx parses ``?...`` as a query string and still hits the bare path).
+    Remaining ``.``/``..`` segments and redundant slashes are then collapsed,
+    and every surviving segment is validated against ``^[A-Za-z0-9_.-]+$`` —
+    anything else (spaces, ``;``, ``&``, ``=``, NUL bytes, ...) raises. The
+    result is that the string checked against the blocklist is guaranteed to
+    be byte-identical to the path handed to the HTTP client.
 
     Args:
         raw: A raw ``module/controller/command`` path (possibly encoded).
 
     Returns:
         The canonical slash-joined path.
+
+    Raises:
+        OPNsenseAPIError: If any path segment contains a character outside
+            ``[A-Za-z0-9_.-]``.
     """
     decoded = raw
     for _ in range(5):
@@ -72,6 +100,10 @@ def _normalize_path(raw: str) -> str:
 
     decoded = decoded.replace("\\", "/")
 
+    # Discard query string / fragment (see docstring — this is what closes
+    # the blocklist bypass where the checked path and the routed path diverge).
+    decoded = re.split(r"[?#]", decoded, maxsplit=1)[0]
+
     segments: list[str] = []
     for segment in decoded.split("/"):
         if segment in ("", "."):
@@ -80,6 +112,9 @@ def _normalize_path(raw: str) -> str:
             if segments:
                 segments.pop()
             continue
+        if not _PATH_SEGMENT_RE.match(segment):
+            msg = f"API path segment contains disallowed characters: {segment!r}"
+            raise OPNsenseAPIError(msg)
         segments.append(segment)
     return "/".join(segments)
 
@@ -95,20 +130,76 @@ def _command_verb(command: str) -> str:
     return first.lower()
 
 
+def _redact_secrets(obj: object) -> object:
+    """Recursively redact secret-valued fields anywhere in a JSON structure.
+
+    Walks dicts and lists. For any dict key whose lowercased name matches a
+    known secret pattern (private keys — WireGuard/IPsec/TLS/CA —, PSKs,
+    passphrases/passwords, API secrets, shared keys, ...) the VALUE is
+    replaced with the literal string ``"***REDACTED***"``, regardless of its
+    original type. Recurses into nested dicts/lists (e.g. a list of
+    WireGuard peers each carrying their own ``psk``) so secrets cannot hide
+    behind nesting.
+    """
+    if isinstance(obj, dict):
+        redacted: dict[str, Any] = {}
+        for key, value in obj.items():
+            if isinstance(key, str) and _SECRET_KEY_RE.search(key.lower()):
+                redacted[key] = "***REDACTED***"
+            else:
+                redacted[key] = _redact_secrets(value)
+        return redacted
+    if isinstance(obj, list):
+        return [_redact_secrets(item) for item in obj]
+    return obj
+
+
+def _clamp_row_count(params: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Clamp an oversized ``rowCount`` without mutating the caller's dict.
+
+    Some OPNsense search endpoints will happily try to serialize an
+    arbitrarily large result set if asked (e.g. ``rowCount=99999999``),
+    which can exhaust server and/or client memory. If ``params`` carries a
+    ``rowCount`` above ``_MAX_ROW_COUNT``, a shallow copy of ``params`` is
+    returned with it clamped; ``params`` itself (the caller's object) is
+    never modified in place.
+    """
+    if not isinstance(params, dict) or "rowCount" not in params:
+        return params
+    try:
+        row_count = int(params["rowCount"])
+    except (TypeError, ValueError):
+        return params
+    if row_count <= _MAX_ROW_COUNT:
+        return params
+    clamped = dict(params)
+    clamped["rowCount"] = _MAX_ROW_COUNT
+    return clamped
+
+
 def _finalize(raw: object) -> dict[str, Any]:
-    """Coerce an API response into a dict and truncate oversized payloads.
+    """Coerce an API response into a dict, redact secrets, and truncate oversized payloads.
 
     Non-dict JSON (lists, scalars) is wrapped as ``{"result": <value>}``.
-    Payloads whose JSON serialization exceeds ~50KB are replaced with a
-    truncated string plus ``_truncated``/``_original_size`` markers.
+    Before the size check, secret-valued fields (private keys, PSKs,
+    passwords, API secrets, ...) are auto-redacted in place, recursively —
+    see ``_redact_secrets``. Payloads whose JSON serialization (post-redaction)
+    exceeds ~50KB are replaced with a truncated string plus
+    ``_truncated``/``_original_size``/``_note`` markers; the truncated
+    ``result`` field is opaque preview text, not parseable JSON.
     """
     result: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {"result": raw}
+
+    redacted = _redact_secrets(result)
+    if isinstance(redacted, dict):
+        result = redacted
 
     serialized = json.dumps(result, default=str)
     if len(serialized) > _MAX_RESPONSE_BYTES:
         return {
             "_truncated": True,
             "_original_size": len(serialized),
+            "_note": "payload truncated; contents are opaque preview text",
             "result": serialized[:_MAX_RESPONSE_BYTES],
         }
     return result
@@ -136,6 +227,10 @@ async def opn_api_call(
     casing that matches the target firewall — this tool passes the command
     through verbatim (it does not auto-translate casing).
 
+    Security precondition: this tool relies on OPNsense itself requiring an
+    HTTP POST (``isPost()``) to perform any mutation, so a write=False GET
+    cannot mutate state even if the write-verb heuristic below is evaded.
+
     Read examples (no writes enabled required):
       * List firewall rules (25.7+):
         module="firewall", controller="filter", command="search_rule",
@@ -160,7 +255,9 @@ async def opn_api_call(
         command: API command, e.g. "search_rule", "status", "add_rule".
         params: Optional JSON body. For read/search endpoints that are POST
             (pagination), pass params (use {} to force the POST). For simple
-            GET endpoints leave it None.
+            GET endpoints leave it None. If present, a "rowCount" above 5000
+            is clamped to 5000 before the request is sent (a copy is made —
+            your dict is never mutated) to bound response size/memory.
         write: Set True for mutating calls (add/set/del/toggle/apply/
             reconfigure/...). Requires OPNSENSE_ALLOW_WRITES=true on the server.
 
@@ -182,7 +279,10 @@ async def opn_api_call(
 
     Returns:
         The API response as a dict. Non-dict JSON is wrapped as {"result": ...}.
-        Oversized responses are truncated with _truncated/_original_size markers.
+        Secret-valued fields (private keys, PSKs, passwords, API secrets, ...)
+        are auto-redacted to "***REDACTED***", recursively, anywhere in the
+        response. Oversized responses are truncated with
+        _truncated/_original_size/_note markers.
 
     Raises:
         OPNsenseAPIError: On empty path components, a refused write, or an API
@@ -195,6 +295,10 @@ async def opn_api_call(
     if not module.strip() or not controller.strip() or not command.strip():
         msg = "module, controller, and command must all be non-empty"
         raise OPNsenseAPIError(msg)
+
+    # Never mutate the caller's dict — _clamp_row_count returns a shallow
+    # copy when clamping is needed, or the original object unchanged.
+    params = _clamp_row_count(params)
 
     path = _normalize_path(f"{module}/{controller}/{command}")
     if not path:
