@@ -107,8 +107,15 @@ class TestToolRegistration:
         }
         assert expected.issubset(tool_names), f"Missing tools: {expected - tool_names}"
 
+    async def test_opn_api_call_registered(self):
+        from opnsense_mcp.server import mcp
+
+        tool_names = {t.name for t in await mcp.list_tools()}
+        assert "opn_api_call" in tool_names
+
     async def test_tool_count_matches_expected(self):
         from opnsense_mcp.server import mcp
 
         tools = await mcp.list_tools()
-        assert len(tools) == 81, f"Expected 81 tools, got {len(tools)}"
+        # 81 upstream tools + opn_api_call (generic passthrough)
+        assert len(tools) == 82, f"Expected 82 tools, got {len(tools)}"
